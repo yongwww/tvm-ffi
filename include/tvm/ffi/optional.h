@@ -24,8 +24,10 @@
  *       storage (`TypeTraits<T>::storage_enabled`), it is backed by a single
  *       TVMFFIAny (Any) with nullopt represented as kTVMFFINone, mirroring
  *       Variant<...>; the layout is then independent of T (sizeof == sizeof(Any))
- *       which keeps the ABI stable. For types that do not enable storage (e.g.
- *       non-owning view types) it falls back to std::optional<T>.
+ *       which keeps the ABI stable. Optional<Function> retains its historical
+ *       pointer-sized representation because it is part of the ModuleObj C++ ABI.
+ *       For types that do not enable storage (e.g. non-owning view types) it falls
+ *       back to std::optional<T>.
  */
 #ifndef TVM_FFI_OPTIONAL_H_
 #define TVM_FFI_OPTIONAL_H_
@@ -42,6 +44,8 @@
 namespace tvm {
 namespace ffi {
 
+class Function;
+
 // Note: We place optional in tvm/ffi instead of tvm/ffi/container
 // because optional itself is an inherent core component of the FFI system.
 /// \cond Doxygen_Suppress
@@ -50,13 +54,20 @@ inline constexpr bool is_optional_type_v = false;
 
 template <typename T>
 inline constexpr bool is_optional_type_v<Optional<T>> = true;
+
+// ModuleObj::GetFunction has historically returned Optional<Function> across a
+// shared-library boundary. Function is nullable and pointer-sized, so preserve
+// that representation instead of wrapping it in a TVMFFIAny.
+template <typename T>
+inline constexpr bool use_ptr_based_optional_v = std::is_same_v<T, Function>;
 /// \endcond
 
 // Fallback specialization for types that do NOT enable Any storage
 // (`TypeTraits<T>::storage_enabled == false`), such as non-owning view types
 // that cannot be moved into an Any. These simply reuse std::optional<T>.
 template <typename T>
-class Optional<T, std::enable_if_t<!TypeTraits<T>::storage_enabled>> {
+class Optional<T,
+               std::enable_if_t<!TypeTraits<T>::storage_enabled && !use_ptr_based_optional_v<T>>> {
  public:
   // default constructors.
   Optional() = default;
@@ -149,7 +160,8 @@ class Optional<T, std::enable_if_t<!TypeTraits<T>::storage_enabled>> {
  * \tparam T The underlying value type (must enable Any storage).
  */
 template <typename T>
-class Optional<T, std::enable_if_t<TypeTraits<T>::storage_enabled>> {
+class Optional<T,
+               std::enable_if_t<TypeTraits<T>::storage_enabled && !use_ptr_based_optional_v<T>>> {
  public:
   /*! \brief default constructor, represents nullopt (Any() is kTVMFFINone). */
   Optional() = default;
@@ -331,6 +343,153 @@ class Optional<T, std::enable_if_t<TypeTraits<T>::storage_enabled>> {
   Any data_;
 };
 
+/*!
+ * \brief Pointer-sized Optional specialization for Function.
+ *
+ * Function is nullable, so nullptr can represent nullopt. This is the same
+ * representation used through TVM-FFI 0.1.12 and keeps
+ * ModuleObj::GetFunction ABI-compatible with modules built by those releases.
+ */
+template <typename T>
+class Optional<T, std::enable_if_t<use_ptr_based_optional_v<T>>> : public ObjectRef {
+ public:
+  using ContainerType = typename T::ContainerType;
+
+  Optional() = default;
+  // NOLINTBEGIN(google-explicit-constructor)
+  Optional(const Optional& other) : ObjectRef(other) {}
+  Optional(Optional&& other) noexcept : ObjectRef(std::move(other)) {}
+  explicit Optional(ffi::UnsafeInit tag) : ObjectRef(tag) {}
+  Optional(std::nullopt_t) {}
+  Optional(std::optional<T> other) {
+    if (other.has_value()) {
+      *this = *std::move(other);
+    }
+  }
+  Optional(T other) : ObjectRef(std::move(other)) {}
+  // NOLINTEND(google-explicit-constructor)
+
+  TVM_FFI_INLINE Optional& operator=(T other) {
+    ObjectRef::operator=(std::move(other));
+    return *this;
+  }
+
+  TVM_FFI_INLINE Optional& operator=(const Optional& other) {
+    data_ = other.data_;
+    return *this;
+  }
+
+  TVM_FFI_INLINE Optional& operator=(std::nullopt_t) {
+    data_ = nullptr;
+    return *this;
+  }
+
+  TVM_FFI_INLINE Optional& operator=(std::nullptr_t) {
+    data_ = nullptr;
+    return *this;
+  }
+
+  TVM_FFI_INLINE Optional& operator=(Optional&& other) noexcept {
+    data_ = std::move(other.data_);
+    return *this;
+  }
+
+  TVM_FFI_INLINE T value() const& {
+    if (TVM_FFI_PREDICT_FALSE(data_ == nullptr)) {
+      TVM_FFI_THROW(RuntimeError) << "Bad optional access";
+    }
+    return details::ObjectUnsafe::ObjectRefFromObjectPtr<T>(data_);
+  }
+
+  TVM_FFI_INLINE T value() && {
+    if (TVM_FFI_PREDICT_FALSE(data_ == nullptr)) {
+      TVM_FFI_THROW(RuntimeError) << "Bad optional access";
+    }
+    return details::ObjectUnsafe::ObjectRefFromObjectPtr<T>(std::move(data_));
+  }
+
+  template <typename U = std::remove_cv_t<T>>
+  TVM_FFI_INLINE T value_or(U&& default_value) const {
+    return data_ != nullptr ? details::ObjectUnsafe::ObjectRefFromObjectPtr<T>(data_)
+                            : T(std::forward<U>(default_value));
+  }
+
+  TVM_FFI_INLINE explicit operator bool() const noexcept { return data_ != nullptr; }
+
+  TVM_FFI_INLINE bool has_value() const noexcept { return data_ != nullptr; }
+
+  TVM_FFI_INLINE T operator*() const& noexcept {
+    return details::ObjectUnsafe::ObjectRefFromObjectPtr<T>(data_);
+  }
+
+  TVM_FFI_INLINE T operator*() && noexcept {
+    return details::ObjectUnsafe::ObjectRefFromObjectPtr<T>(std::move(data_));
+  }
+
+  TVM_FFI_INLINE bool operator==(std::nullopt_t) const noexcept { return !has_value(); }
+  TVM_FFI_INLINE bool operator!=(std::nullopt_t) const noexcept { return has_value(); }
+  TVM_FFI_INLINE bool operator==(std::nullptr_t) const noexcept { return !has_value(); }
+  TVM_FFI_INLINE bool operator!=(std::nullptr_t) const noexcept { return has_value(); }
+
+  TVM_FFI_INLINE auto operator==(const Optional& other) const { return EQToOptional(other); }
+  TVM_FFI_INLINE auto operator!=(const Optional& other) const { return NEToOptional(other); }
+
+  TVM_FFI_INLINE auto operator==(const std::optional<T>& other) const {
+    return EQToOptional(other);
+  }
+  TVM_FFI_INLINE auto operator!=(const std::optional<T>& other) const {
+    return NEToOptional(other);
+  }
+
+  TVM_FFI_INLINE auto operator==(const T& other) const {
+    using RetType = decltype(value() == other);
+    if (same_as(other)) return RetType(true);
+    if (has_value()) return operator*() == other;
+    return RetType(false);
+  }
+
+  TVM_FFI_INLINE auto operator!=(const T& other) const { return !(*this == other); }
+
+  template <typename U>
+  TVM_FFI_INLINE auto operator==(const U& other) const {
+    using RetType = decltype(value() == other);
+    if (!has_value()) return RetType(false);
+    return operator*() == other;
+  }
+
+  template <typename U>
+  TVM_FFI_INLINE auto operator!=(const U& other) const {
+    using RetType = decltype(value() != other);
+    if (!has_value()) return RetType(true);
+    return operator*() != other;
+  }
+
+  TVM_FFI_INLINE const ContainerType* get() const {
+    return static_cast<ContainerType*>(data_.get());
+  }
+
+ private:
+  template <typename U>
+  TVM_FFI_INLINE auto EQToOptional(const U& other) const {
+    using RetType = decltype(operator*() == *other);
+    if (same_as(other)) return RetType(true);
+    if (has_value() && other.has_value()) {
+      return operator*() == *other;
+    }
+    return RetType(false);
+  }
+
+  template <typename U>
+  TVM_FFI_INLINE auto NEToOptional(const U& other) const {
+    using RetType = decltype(operator*() != *other);
+    if (same_as(other)) return RetType(false);
+    if (has_value() && other.has_value()) {
+      return operator*() != *other;
+    }
+    return RetType(true);
+  }
+};
+
 template <typename T>
 inline constexpr bool use_default_type_traits_v<Optional<T>> = false;
 
@@ -342,7 +501,13 @@ struct TypeTraits<Optional<T>> : public TypeTraitsBase {
   static constexpr bool storage_enabled = TypeTraits<T>::storage_enabled;
 
   TVM_FFI_INLINE static void CopyToAnyView(const Optional<T>& src, TVMFFIAny* result) {
-    if constexpr (TypeTraits<T>::storage_enabled) {
+    if constexpr (use_ptr_based_optional_v<T>) {
+      if (src.has_value()) {
+        TypeTraits<T>::CopyToAnyView(*src, result);
+      } else {
+        TypeTraits<std::nullptr_t>::CopyToAnyView(nullptr, result);
+      }
+    } else if constexpr (TypeTraits<T>::storage_enabled) {
       // Storage-enabled: the Any already holds the exact representation.
       *result = src.ToAnyView().CopyToTVMFFIAny();
     } else {
@@ -355,7 +520,13 @@ struct TypeTraits<Optional<T>> : public TypeTraitsBase {
   }
 
   TVM_FFI_INLINE static void MoveToAny(Optional<T> src, TVMFFIAny* result) {
-    if constexpr (TypeTraits<T>::storage_enabled) {
+    if constexpr (use_ptr_based_optional_v<T>) {
+      if (src.has_value()) {
+        TypeTraits<T>::MoveToAny(*std::move(src), result);
+      } else {
+        TypeTraits<std::nullptr_t>::CopyToAnyView(nullptr, result);
+      }
+    } else if constexpr (TypeTraits<T>::storage_enabled) {
       *result = details::AnyUnsafe::MoveAnyToTVMFFIAny(std::move(src).MoveToAny());
     } else {
       if (src.has_value()) {
@@ -372,7 +543,10 @@ struct TypeTraits<Optional<T>> : public TypeTraitsBase {
   }
 
   TVM_FFI_INLINE static Optional<T> CopyFromAnyViewAfterCheck(const TVMFFIAny* src) {
-    if constexpr (TypeTraits<T>::storage_enabled) {
+    if constexpr (use_ptr_based_optional_v<T>) {
+      if (src->type_index == TypeIndex::kTVMFFINone) return Optional<T>(std::nullopt);
+      return Optional<T>(TypeTraits<T>::CopyFromAnyViewAfterCheck(src));
+    } else if constexpr (TypeTraits<T>::storage_enabled) {
       return Optional<T>(Any(AnyView::CopyFromTVMFFIAny(*src)));
     } else {
       if (src->type_index == TypeIndex::kTVMFFINone) return Optional<T>(std::nullopt);
@@ -381,7 +555,10 @@ struct TypeTraits<Optional<T>> : public TypeTraitsBase {
   }
 
   TVM_FFI_INLINE static Optional<T> MoveFromAnyAfterCheck(TVMFFIAny* src) {
-    if constexpr (TypeTraits<T>::storage_enabled) {
+    if constexpr (use_ptr_based_optional_v<T>) {
+      if (src->type_index == TypeIndex::kTVMFFINone) return Optional<T>(std::nullopt);
+      return Optional<T>(TypeTraits<T>::MoveFromAnyAfterCheck(src));
+    } else if constexpr (TypeTraits<T>::storage_enabled) {
       return Optional<T>(details::AnyUnsafe::MoveTVMFFIAnyToAny(src));
     } else {
       if (src->type_index == TypeIndex::kTVMFFINone) return Optional<T>(std::nullopt);

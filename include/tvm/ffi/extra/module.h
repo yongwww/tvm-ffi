@@ -36,6 +36,11 @@ namespace ffi {
 // forward declare Module
 class Module;
 
+static_assert(sizeof(Optional<Function>) == sizeof(Function),
+              "ModuleObj::GetFunction return must remain pointer-sized");
+static_assert(alignof(Optional<Function>) == alignof(Function),
+              "ModuleObj::GetFunction return alignment must remain stable");
+
 /*!
  * \brief A module that can dynamically load ffi::Functions or exportable source code.
  * \sa Module
@@ -57,10 +62,10 @@ class TVM_FFI_EXTRA_CXX_API ModuleObj : public Object {
   /*!
    * \brief Get a ffi::Function from the module.
    * \param name The name of the function.
-   * \return The function, or nullptr if it is not found.
-   * \note The nullable Function return keeps this virtual interface pointer-sized.
+   * \return The function.
+   * \note Optional<Function> is pointer-sized to preserve this virtual interface's ABI.
    */
-  virtual Function GetFunction(const String& name) = 0;
+  virtual Optional<Function> GetFunction(const String& name) = 0;
   /*!
    * \brief Returns true if this module has a definition for a function of \p name.
    *
@@ -71,7 +76,7 @@ class TVM_FFI_EXTRA_CXX_API ModuleObj : public Object {
    * \param name The name of the function.
    * \return True if the module implements the function, false otherwise.
    */
-  virtual bool ImplementsFunction(const String& name) { return GetFunction(name) != nullptr; }
+  virtual bool ImplementsFunction(const String& name) { return GetFunction(name).has_value(); }
   /*!
    * \brief Get the docstring of the function, if available.
    * \param name The name of the function.
@@ -143,9 +148,9 @@ class TVM_FFI_EXTRA_CXX_API ModuleObj : public Object {
    * \brief Overloaded function to optionally query from imports.
    * \param name The name of the function.
    * \param query_imports Whether to query imported modules.
-   * \return The function, or nullptr if it is not found.
+   * \return The function.
    */
-  Function GetFunction(const String& name, bool query_imports);
+  Optional<Function> GetFunction(const String& name, bool query_imports);
   /*!
    * \brief Overloaded function to optionally query from imports.
    * \param name The name of the function.

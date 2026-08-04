@@ -18,10 +18,12 @@
  */
 //! In-place mirror of C++ `ffi::Optional<T>` (`include/tvm/ffi/optional.h`).
 //!
-//! C++ `ffi::Optional<T>` is uniformly backed by a single 16-byte `TVMFFIAny`
-//! regardless of `T`, with `type_index == kTVMFFINone` meaning `nullopt`. This
-//! makes the layout independent of the contained type, so a single Rust type
-//! mirrors every `T`.
+//! C++ `ffi::Optional<T>` is normally backed by a single 16-byte `TVMFFIAny`,
+//! with `type_index == kTVMFFINone` meaning `nullopt`. This makes the layout
+//! independent of the contained type, so a single Rust type mirrors those C++
+//! optionals. The C++ `Optional<Function>` type is an ABI-preserving exception:
+//! it retains its historical pointer-sized layout and must not be mirrored by
+//! this Rust type.
 //!
 //! [`Optional<T>`] is `#[repr(transparent)]` over [`Any`] (the same 16-byte
 //! `TVMFFIAny` cell) and decodes such a field's bytes in place — no FFI call, no
@@ -41,12 +43,14 @@ use std::fmt::{self, Debug};
 use std::marker::PhantomData;
 use tvm_ffi_sys::TVMFFITypeIndex as TypeIndex;
 
-/// In-place mirror of C++ `ffi::Optional<T>`: a single 16-byte `TVMFFIAny` cell
-/// (wrapped as [`Any`]) whose `type_index == kTVMFFINone` encodes `nullopt`.
+/// In-place mirror of an Any-backed C++ `ffi::Optional<T>`: a single 16-byte
+/// `TVMFFIAny` cell (wrapped as [`Any`]) whose `type_index == kTVMFFINone`
+/// encodes `nullopt`.
 ///
-/// Layout-compatible with the C++ type (`size_of == 16`); see the [module
-/// docs](self). Reuses [`Any`]'s reference-counting `Clone`/`Drop`, which are a
-/// no-op on the `nullopt` cell (`type_index` below `kTVMFFIStaticObjectBegin`).
+/// Layout-compatible with the corresponding Any-backed C++ type (`size_of ==
+/// 16`); see the [module docs](self). Reuses [`Any`]'s reference-counting
+/// `Clone`/`Drop`, which are a no-op on the `nullopt` cell (`type_index` below
+/// `kTVMFFIStaticObjectBegin`).
 #[repr(transparent)]
 pub struct Optional<T: AnyCompatible> {
     // Holds either the value's `TVMFFIAny` representation or a `kTVMFFINone` cell.

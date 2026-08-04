@@ -20,6 +20,7 @@
 #include <tvm/ffi/any.h>
 #include <tvm/ffi/container/array.h>
 #include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/function.h>
 #include <tvm/ffi/memory.h>
 #include <tvm/ffi/optional.h>
 
@@ -41,6 +42,10 @@ static_assert(TypeTraits<Optional<int>>::storage_enabled == TypeTraits<int>::sto
 static_assert(TypeTraits<Optional<int>>::storage_enabled, "int is storage-enabled");
 static_assert(TypeTraits<Optional<TInt>>::storage_enabled == TypeTraits<TInt>::storage_enabled);
 static_assert(TypeTraits<Optional<TInt>>::storage_enabled, "ObjectRef is storage-enabled");
+static_assert(TypeTraits<Optional<Function>>::storage_enabled,
+              "Optional<Function> remains FFI-storage-enabled");
+static_assert(sizeof(Optional<Function>) == sizeof(Function));
+static_assert(alignof(Optional<Function>) == alignof(Function));
 // A non-owning view type is NOT storage-enabled; the pass-through must carry that.
 static_assert(!TypeTraits<TensorView>::storage_enabled);
 static_assert(TypeTraits<Optional<TensorView>>::storage_enabled ==
@@ -64,10 +69,33 @@ TEST(Optional, StorageEnabledPassThrough) {
   EXPECT_EQ(back.value().value(), 7);
 }
 
+TEST(Optional, FunctionPointerSizedABI) {
+  Optional<Function> absent;
+  EXPECT_FALSE(absent.has_value());
+  EXPECT_EQ(absent, std::nullopt);
+
+  Function answer = Function::FromTyped([]() -> int64_t { return 42; });
+  Optional<Function> present = answer;
+  EXPECT_TRUE(present.has_value());
+  EXPECT_EQ(present.value()().cast<int64_t>(), 42);
+
+  Any present_any = present;
+  Optional<Function> present_roundtrip = present_any.cast<Optional<Function>>();
+  EXPECT_TRUE(present_roundtrip.has_value());
+  EXPECT_EQ((*present_roundtrip)().cast<int64_t>(), 42);
+
+  Any absent_any = absent;
+  Optional<Function> absent_roundtrip = absent_any.cast<Optional<Function>>();
+  EXPECT_FALSE(absent_roundtrip.has_value());
+
+  present = std::nullopt;
+  EXPECT_FALSE(present.has_value());
+}
+
 TEST(Optional, TInt) {
   Optional<TInt> x;
   Optional<TInt> y = TInt(11);
-  // Optional<T> is uniformly backed by a single Any (TVMFFIAny) regardless of T.
+  // Optional<TInt> uses the standard Any-backed representation.
   static_assert(sizeof(Optional<TInt>) == sizeof(Any));
 
   EXPECT_TRUE(!x.has_value());
@@ -250,10 +278,9 @@ TEST(Optional, Bytes) {
   static_assert(sizeof(Optional<Bytes>) == sizeof(Any));
 }
 
+// Except for the pointer-sized Optional<Function> C++ ABI specialization,
 // Optional<T> is uniformly backed by a single TVMFFIAny (Any), so its layout is
-// independent of the contained type: every Optional<T> has the size and
-// alignment of a TVMFFIAny. (The Rust binding's in-place Optional<T> mirror is a
-// separate follow-up that adopts this uniform 16-byte representation.)
+// independent of the contained type.
 template <typename... T>
 constexpr bool all_optional_layouts_uniform_v =
     ((sizeof(Optional<T>) == sizeof(TVMFFIAny) && alignof(Optional<T>) == alignof(TVMFFIAny)) &&
